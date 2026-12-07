@@ -12,11 +12,13 @@
 //! Layer is chosen; the colouring runs here.
 
 use effectz_color::BlendMode;
-use effectz_effects::EffectCtx;
+use effectz_effects::{Buf, EffectCtx};
 use effectz_raster::Image;
 
+use rayon::prelude::*;
+
 use crate::context::{Enc, GpuImage, Params};
-use crate::effects::{GBuf, box_passes, gaussian_blur};
+use crate::effects::{GBuf, box_passes, gaussian_blur, run};
 use crate::ops::mode_id;
 
 /// Compute entry points in `fx_pixel2.wgsl`.
@@ -86,14 +88,6 @@ pub(crate) fn apply(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<G
     }
 }
 
-/// A same-size per-pixel kernel over the buffer.
-fn run(e: &mut Enc, entry: &str, p: &Params, mut b: GBuf, aux: Option<&GpuImage>, data: Option<&wgpu::Buffer>) -> Option<GBuf> {
-    let out = e.scratch(b.img.width, b.img.height);
-    e.pixels(entry, p, &b.img, aux, &out, data);
-    b.img = out;
-    Some(b)
-}
-
 /// A one-value plane (x) of `img` (`fp2_plane` kind / property), softened by util::gauss_plane.
 fn plane(e: &mut Enc, img: &GpuImage, kind: u32, prop: u32, soft: f64) -> GpuImage {
     let mut p = Params::default();
@@ -111,7 +105,7 @@ pub(crate) fn gauss_plane(e: &mut Enc, img: &GpuImage, sx: f64, sy: f64) -> GpuI
         if sigma <= 0.05 {
             continue;
         }
-        for r in crate::effects::box_radii(sigma, 3) {
+        for r in effectz_raster::blur::box_radii(sigma, 3) {
             if r == 0 {
                 continue;
             }
@@ -125,9 +119,13 @@ pub(crate) fn gauss_plane(e: &mut Enc, img: &GpuImage, sx: f64, sy: f64) -> GpuI
     cur
 }
 
-// ---------------------------------------------------------------- blurs (blur2, blur3)
+// blurs (blur2, blur3)
 
 fn cross_blur(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
+    // Not on the GPU path: Repeat Edge Pixels; the CPU effect renders it.
+    if ctx.params.b("repeatEdge") {
+        return None;
+    }
     let rx = (ctx.params.f("radiusX").max(0.0) * b.scale).round() as usize;
     let ry = (ctx.params.f("radiusY").max(0.0) * b.scale).round() as usize;
     if rx == 0 && ry == 0 {
@@ -161,6 +159,13 @@ fn radial_blur(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
 }
 
 fn vector_blur(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
+    // Not on the GPU path: Ridge Smoothness, another Property or a Vector Map; the CPU effect renders it.
+    if ctx.params.f("ridgeSmoothness") > 0.0
+        || ctx.params.e("property") != 4
+        || matches!(ctx.params.get("vectorMap"), Some(effectz_keyframe::Value::Layer(Some(_))))
+    {
+        return None;
+    }
     let amount = ctx.params.f("amount").max(0.0) * b.scale;
     if amount < 0.5 {
         return Some(b);
@@ -190,29 +195,10 @@ fn grow_bounds(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
     Some(b)
 }
 
-// ---------------------------------------------------------------- per-pixel colour effects
+// per-pixel colour effects
 
-/// channel2::cc_composite's Composite Original modes.
-fn composite_mode(m: u32) -> BlendMode {
-    match m {
-        2 => BlendMode::Add,
-        3 => BlendMode::Multiply,
-        4 => BlendMode::Screen,
-        5 => BlendMode::Overlay,
-        6 => BlendMode::SoftLight,
-        7 => BlendMode::HardLight,
-        8 => BlendMode::Darken,
-        9 => BlendMode::Lighten,
-        10 => BlendMode::Difference,
-        11 => BlendMode::Hue,
-        12 => BlendMode::Saturation,
-        13 => BlendMode::Color,
-        14 => BlendMode::Luminosity,
-        15 => BlendMode::StencilAlpha,
-        _ => BlendMode::Normal,
-    }
-}
-
+/// The per-pixel effects of `fp2_point` (Cineon, HDR Compander and Highlight Compression, CC
+/// Overbrights, CC Composite, Color Link): their parameters packed for the kernel, or `None`.
 fn point(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     let pr = ctx.params;
     let mut p = Params::default();
@@ -225,8 +211,11 @@ fn point(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
             let rolloff = pr.f("highlightRolloff") as f32;
             let offset = |black: f32, white: f32| 10f32.powf((black - white) * 0.002 / 0.6);
             let knee = 1.0 - (rolloff / 100.0).clamp(0.0, 0.99);
-            p.u[0] = [0, pr.e("conversionType"), 0, 0];
-            p.f[0] = [offset(black, white), knee, white, pr.f("gamma") as f32];
+            let version_2 = pr.f("version") >= 2.0;
+            // Version 1 keeps the saved Gamma, where 1.7 gives linear output.
+            let gamma = if version_2 { effectz_effects::cineon_gamma(pr) } else { pr.f("gamma") };
+            p.u[0] = [0, pr.e("conversionType"), version_2 as u32, 0];
+            p.f[0] = [offset(black, white), knee, white, gamma as f32];
             p.f[1] = [pr.f("internalBlackPoint") as f32, pr.f("internalWhitePoint") as f32, 0.0, 0.0];
             p.f[2] = [offset(95.0, 685.0), knee, 685.0, 1.7];
         }
@@ -236,24 +225,29 @@ fn point(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
         }
         "ec.utility.hdrcompression" => {
             let t = (pr.f("amount") / 100.0).clamp(0.0, 1.0) as f32;
-            if t <= 0.0 {
+            // A NaN Amount keeps the layer, as on the CPU.
+            if t <= 0.0 || !t.is_finite() {
                 return Some(b);
             }
             p.u[0][0] = 2;
-            p.f[0][0] = 1.0 - 0.5 * t;
+            p.f[0][0] = t;
         }
         "ec.utility.ccoverbrights" => {
             p.u[0] = [3, pr.e("channel"), 0, 0];
             p.f[0] = pr.color("highlightColor");
         }
         "ec.channel.cccomposite" => {
+            if matches!(pr.get("topLayer"), Some(effectz_keyframe::Value::Layer(Some(_)))) {
+                // A Top Layer is composited on the CPU.
+                return None;
+            }
             if let Some(source) = ctx.env.host.and_then(|h| h.original()) {
                 let fitted = effectz_effects::util::fit_buffer(source, b.img.width, b.img.height, b.offset, b.scale);
                 original = Some(e.g.upload_image(&fitted)?);
             }
             p.u[1][0] = original.is_some() as u32;
             let m = pr.e("compositeOriginal");
-            let mode = if m == 1 { BlendMode::Normal } else { composite_mode(m) };
+            let mode = if m == 1 { BlendMode::Normal } else { effectz_effects::cc_composite_mode(m) };
             p.u[0] = [6, (m == 1) as u32, mode_id(mode), pr.b("rgbOnly") as u32];
             p.f[0][0] = (pr.f("opacity") as f32 / 100.0).clamp(0.0, 1.0);
         }
@@ -276,7 +270,7 @@ fn point(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     run(e, "fp2_point", &p, b, original.as_ref(), None)
 }
 
-// ---------------------------------------------------------------- CC Block Load (stylize3)
+// CC Block Load (stylize3)
 
 fn block_load(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
     let c = (ctx.params.f("completion") / 100.0).clamp(0.0, 1.0);
@@ -285,10 +279,11 @@ fn block_load(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
     }
     let (w, h) = (b.img.width as usize, b.img.height as usize);
     let nlev = (w.max(h).max(2) as f64).log2().ceil() as u32;
-    let lp = c * (nlev + 1) as f64;
+    let passes = effectz_effects::block_reveal_passes(ctx.params.get("scans").map_or(32.0, effectz_keyframe::Value::as_f64), nlev);
+    let lp = c * passes as f64;
     let done = lp.floor() as u32;
     let frac = (lp - done as f64) as f32;
-    let size = |k: u32| 1usize << (nlev - k.min(nlev));
+    let size = |k: u32| effectz_effects::block_reveal_size(passes, nlev, k);
     let means = |e: &mut Enc, s: usize| {
         let mut p = Params::default();
         p.u[0][0] = s as u32;
@@ -313,7 +308,7 @@ fn block_load(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
     Some(b)
 }
 
-// ---------------------------------------------------------------- CC Burn Film (stylize3)
+// CC Burn Film (stylize3)
 
 fn burn_film(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     let burn = (ctx.params.f("burn") / 100.0).clamp(0.0, 1.0) as f32;
@@ -332,9 +327,13 @@ fn burn_film(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     run(e, "fp2_burn", &p, b, None, None)
 }
 
-// ---------------------------------------------------------------- CC Glass / CC Plastic (stylize3)
+// CC Glass / CC Plastic (stylize3)
 
 fn bump(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
+    // Not on the GPU path: Dust or an Ambient Light Color; the CPU effect renders it.
+    if id == "ec.stylize.ccplastic" && (ctx.params.f("dust") > 0.0 || ctx.params.color("ambientLightColor")[..3] != [1.0, 1.0, 1.0]) {
+        return None;
+    }
     let glass = id == "ec.stylize.ccglass";
     // stylize3::height_field.
     let src = crate::fx_key::fitted(e, ctx, &b, effectz_effects::bump_layer_id(ctx), true, false)?.unwrap_or_else(|| b.img.clone());
@@ -377,17 +376,27 @@ fn clamp_plane(e: &mut Enc, pl: &GpuImage, lo: f32, hi: f32) -> GpuImage {
     out
 }
 
-// ---------------------------------------------------------------- CC HexTile / CC Mr. Smoothie (stylize3)
+// CC HexTile / CC Mr. Smoothie (stylize3)
 
 fn hextile(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
-    let r = (ctx.params.f("radius") * b.scale).max(0.5);
-    let c = b.to_px(ctx.params.v2("center"));
-    let (sn, cs) = ctx.params.f("rotate").to_radians().sin_cos();
-    let mut p = Params::default();
-    p.u[0][0] = ctx.params.e("render");
-    p.f[0] = [c.0 as f32, c.1 as f32, r as f32, (ctx.params.f("smearing") / 100.0).clamp(0.0, 1.0) as f32];
-    p.f[1] = [sn as f32, cs as f32, 0.0, 0.0];
-    run(e, "fp2_hextile", &p, b, None, None)
+    let count = (b.img.width as usize).checked_mul(b.img.height as usize)?;
+    if count.checked_mul(8)? > e.g.device.limits().max_storage_buffer_binding_size as usize {
+        return None;
+    }
+    let geometry = effectz_effects::HexTile::new(
+        ctx,
+        &Buf { img: Image { width: b.img.width, height: b.img.height, data: vec![] }, offset: b.offset, scale: b.scale },
+    );
+    let stride = (b.img.width as usize).checked_mul(2)?.max(2);
+    let mut coords = vec![0.0; count.checked_mul(2)?];
+    coords.par_chunks_mut(stride).enumerate().for_each(|(y, row)| {
+        for (x, xy) in row.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+            let (sx, sy) = geometry.source_at(x as u32, y as u32);
+            *xy = [sx as f32, sy as f32];
+        }
+    });
+    let data = e.data(&coords);
+    run(e, "fp2_hextile", &Params::default(), b, None, Some(&data))
 }
 
 fn smoothie(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
@@ -402,7 +411,7 @@ fn smoothie(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     run(e, "fp2_smoothie", &p, b, Some(&pl), None)
 }
 
-// ---------------------------------------------------------------- Inner/Outer Key (keying2)
+// Inner/Outer Key (keying2)
 
 fn inner_outer(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     let Some(plan) = effectz_effects::inner_outer_plan(ctx, &geo(&b)) else { return Some(b) };
@@ -469,7 +478,7 @@ fn inner_outer(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     }
 }
 
-// ---------------------------------------------------------------- CC Simple Wire Removal (keying2)
+// CC Simple Wire Removal (keying2)
 
 fn wire_removal(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     let half = (ctx.params.f("thickness") * b.scale * 0.5).max(0.0);
@@ -497,7 +506,7 @@ fn wire_removal(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     run(e, "fp2_wire", &p, b, None, None)
 }
 
-// ---------------------------------------------------------------- Basic 3D (obsolete)
+// Basic 3D (obsolete)
 
 fn basic_3d(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     let swivel = ctx.params.f("swivel").to_radians();
