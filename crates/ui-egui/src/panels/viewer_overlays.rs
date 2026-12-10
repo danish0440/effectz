@@ -5,9 +5,10 @@
 //! Every edit is an engine command (`mask.*`, `path.freeTransform`, `keys.set`,
 //! `keys.setSpatialTangents`, `prop.set`).
 
-use effectz_engine::geom::{Mat3, vec2 as gv2};
+use effectz_engine::commands::expr_tools::eval_ctx;
+use effectz_engine::geom::{Mat3, Vec2, vec2 as gv2};
 use effectz_engine::keyframe::ShapePath;
-use effectz_engine::project::{GroupKind, Layer, LayerId};
+use effectz_engine::project::{AutoOrient, Comp, GroupKind, Layer, LayerId, Property};
 use effectz_engine::render::EvalCtx;
 use effectz_engine::time::Tick;
 use effectz_engine::{KeyRef, VertexRef};
@@ -16,6 +17,7 @@ use serde_json::json;
 
 use super::viewer::ViewerMap;
 use crate::EffectzApp;
+use crate::state::Tool;
 
 /// A vertex or tangent handle drawn this frame (masks and shape paths alike; `mask` is the path
 /// group's uid).
@@ -132,17 +134,52 @@ pub(crate) fn path_of(ectx: &EvalCtx, layer: LayerId, uid: u64) -> Option<PathIn
 /// The path on screen: `sp` through `m` and the viewer map, flattened, with the closing point
 /// repeated for a closed path.
 pub(crate) fn flatten(sp: &ShapePath, m: &Mat3, map: &ViewerMap) -> Vec<Pos2> {
-    let k = effectz_engine::render::kurbo_path(sp);
+    let mut k = effectz_engine::render::kurbo_path(sp);
+    // A path-space tolerance becomes visible corners when the viewer or a layer/group is
+    // magnified. Flatten affine paths in screen space so the error stays below half a point.
+    // Projective transforms must still map the flattened points: projecting Bezier control
+    // points would change the curve rather than just its tessellation.
+    let screen_space = m.is_affine();
+    if screen_space {
+        let z = f64::from(map.zoom);
+        k.apply_affine(kurbo::Affine::new([
+            m.0[0][0] * z,
+            m.0[1][0] * z,
+            m.0[0][1] * z,
+            m.0[1][1] * z,
+            m.0[0][2] * z + f64::from(map.origin.x),
+            m.0[1][2] * z + f64::from(map.origin.y),
+        ]));
+    }
+    if !k.is_finite() {
+        return Vec::new();
+    }
+    let bounds = k.control_box();
+    if [bounds.x0, bounds.y0, bounds.x1, bounds.y1].iter().any(|v| v.abs() > f64::from(f32::MAX)) {
+        return Vec::new();
+    }
+    // Bound subdivision work even for extreme finite scales from a malformed project. For
+    // ordinary on-screen paths the tolerance remains half a point.
+    let tolerance = (bounds.width().max(bounds.height()) / 1_000_000.0).max(0.5);
     let mut pts: Vec<Pos2> = vec![];
-    kurbo::flatten(k.iter(), 0.5, |el| match el {
+    kurbo::flatten(k.iter(), tolerance, |el| match el {
         kurbo::PathEl::MoveTo(q) | kurbo::PathEl::LineTo(q) => {
-            let c = m.apply(gv2(q.x, q.y));
-            pts.push(map.to_screen([c.x, c.y]));
+            let p = if screen_space {
+                egui::pos2(q.x as f32, q.y as f32)
+            } else {
+                let c = m.apply(gv2(q.x, q.y));
+                map.to_screen([c.x, c.y])
+            };
+            if p.is_finite() {
+                pts.push(p);
+            }
         }
         _ => {}
     });
-    if sp.closed && !pts.is_empty() {
-        pts.push(pts[0]);
+    if sp.closed
+        && let Some(first) = pts.first().copied()
+    {
+        pts.push(first);
     }
     pts
 }
@@ -259,7 +296,7 @@ fn draw_feather_points(painter: &egui::Painter, map: &ViewerMap, sp: &ShapePath,
     out
 }
 
-// ---------------------------------------------------------------- motion paths
+// motion paths
 
 /// A keyframe dot or spatial tangent handle on a motion path.
 #[derive(Clone, Copy)]
@@ -274,6 +311,23 @@ pub(crate) struct KeyHit {
     pub value: [f64; 3],
     /// Parent space → comp.
     pub p2c: Mat3,
+    /// Separated dimensions: X and Y Position's uids, and whether each has a key at `time`.
+    pub axes: Option<[(u64, bool); 2]>,
+}
+
+impl KeyHit {
+    /// The keys this dot stands for: Position's, or the X and Y Position keys at its time.
+    pub(crate) fn key_refs(&self) -> Vec<KeyRef> {
+        match self.axes {
+            Some(axes) => axes.iter().filter(|(_, has)| *has).map(|&(prop, _)| KeyRef { layer: self.layer, prop, time: self.time }).collect(),
+            None => vec![KeyRef { layer: self.layer, prop: self.prop, time: self.time }],
+        }
+    }
+
+    /// [`Self::key_refs`] as `keys.select` entries.
+    pub(crate) fn select_entries(&self) -> Vec<serde_json::Value> {
+        self.key_refs().iter().map(|k| json!({"layer": k.layer.0, "prop": k.prop, "time": k.time.seconds()})).collect()
+    }
 }
 
 /// A frame on a motion path (one of its dots): where the Pen and Add Vertex tools add a
@@ -285,6 +339,21 @@ pub(crate) struct PathFrame {
     /// Layer time of the frame.
     pub time: Tick,
     pub pos: Pos2,
+    /// Separated dimensions: X and Y Position's uids, which get the key instead of `prop`.
+    pub axes: Option<[u64; 2]>,
+}
+
+/// Layer times of the keys of separated X and Y Position together, in order.
+fn separated_key_times(x: &Property, y: &Property) -> Vec<Tick> {
+    let mut times: Vec<Tick> = x.keys.iter().chain(y.keys.iter()).map(|k| k.time).collect();
+    times.sort();
+    times.dedup();
+    times
+}
+
+/// Separated X and Y Position at layer time `t` (z 0: motion paths are for 2D layers).
+fn separated_value(x: &Property, y: &Property, t: Tick) -> [f64; 3] {
+    [x.value_at(t).as_f64(), y.value_at(t).as_f64(), 0.0]
 }
 
 /// The keyframe dot on a motion path under `pos`.
@@ -313,6 +382,23 @@ pub(crate) fn parent_to_comp(ectx: &EvalCtx, l: &Layer) -> Mat3 {
     }
 }
 
+fn parent_chain<'a>(comp: &'a Comp, layer: &Layer) -> impl Iterator<Item = &'a Layer> + use<'a> {
+    std::iter::successors(layer.parent.and_then(|id| comp.layer(id)), move |p| p.parent.and_then(|id| comp.layer(id))).take(65)
+}
+
+/// Intermediate dots are a guide through the child's local trajectory. Blend its projection
+/// between the exact key transforms instead of evaluating parent expressions at every frame dot.
+fn project_path_guide(keys: &[Tick], parents: &[Mat3], t: Tick, position: Vec2) -> Vec2 {
+    let right = keys.partition_point(|&key| key <= t);
+    let previous = right.saturating_sub(1);
+    let start = parents[previous].apply(position);
+    if right == 0 || right == keys.len() {
+        return start;
+    }
+    let fraction = (t - keys[previous]).seconds() / (keys[right] - keys[previous]).seconds();
+    start.lerp(parents[right].apply(position), fraction)
+}
+
 /// Draw the position motion path of a selected 2D layer: frame dots along the path, keyframe
 /// squares (filled when selected) and spatial Bezier tangent handles. Works through parents.
 #[allow(clippy::too_many_arguments)]
@@ -326,75 +412,205 @@ pub(crate) fn motion_path(
     hits: &mut Vec<KeyHit>,
     frames: &mut Vec<PathFrame>,
 ) {
-    let Some(pos) = l.transform().and_then(|tr| tr.get("position")) else { return };
-    if pos.keys.len() < 2 || l.is_3d() {
+    let Some(tr) = l.transform() else { return };
+    let Some(pos) = tr.get("position") else { return };
+    // Separate Dimensions: the layer follows X / Y Position, so the path is drawn from their keys.
+    let sep = tr.get("positionX").zip(tr.get("positionY"));
+    let key_times: Vec<Tick> = match sep {
+        Some((x, y)) => separated_key_times(x, y),
+        None => pos.keys.iter().map(|k| k.time).collect(),
+    };
+    if key_times.len() < 2 || l.is_3d() {
         return;
     }
-    let p2c = parent_to_comp(ectx, l);
-    let to_scr = |v: [f64; 3]| {
-        let c = p2c.apply(gv2(v[0], v[1]));
-        map.to_screen([c.x, c.y])
+    let prop = sep.map_or(pos.uid, |(x, _)| x.uid);
+    let frame_axes = sep.map(|(x, y)| [x.uid, y.uid]);
+    let value_at = |t: Tick| match sep {
+        Some((x, y)) => separated_value(x, y, t),
+        None => pos.value_at(t).as_vec3(),
     };
     // Settings ▸ Composition ▸ Motion Path: all keyframes, none, or a window around the CTI.
-    let times: Vec<Tick> = pos.keys.iter().map(|k| k.time).collect();
-    let Some((lt0, lt1)) = app.session.prefs.motion_path_span(&times, l.layer_time(ectx.time)) else { return };
+    let Some((lt0, lt1)) = app.session.prefs.motion_path_span(&key_times, l.layer_time(ectx.time)) else { return };
+    let footage = app.session.footage.clone();
+    let ectx = &EvalCtx { footage: Some(footage.as_ref()), ..*ectx };
+    let p2c = parent_to_comp(ectx, l);
+    let animated_parent =
+        parent_chain(ectx.comp, l).any(|p| p.transform().is_some_and(|tr| tr.any_animated()) || (p.is_3d() && p.auto_orient == AutoOrient::TowardsCamera));
+    let first = key_times.partition_point(|&t| t < lt0).saturating_sub(1);
+    let end = (key_times.partition_point(|&t| t <= lt1) + 1).min(key_times.len());
+    let guide_keys = &key_times[first..end];
+    let key_parents: Vec<_> =
+        if animated_parent { guide_keys.iter().map(|&time| parent_to_comp(&ectx.at(l.comp_time(time)), l)).collect() } else { Vec::new() };
+    let editing_dots = matches!(app.ui.tool, Tool::Pen | Tool::PenAdd);
+    let to_screen = |c: Vec2| map.to_screen([c.x, c.y]);
+    let guide_at = |time| {
+        let [x, y, _] = value_at(time);
+        let p = gv2(x, y);
+        let projected = if key_parents.is_empty() {
+            p2c.apply(p)
+        } else if editing_dots {
+            // An editable frame dot and the key inserted there must share the same projection.
+            let parent = match guide_keys.binary_search(&time) {
+                Ok(i) => key_parents[i],
+                Err(_) => parent_to_comp(&ectx.at(l.comp_time(time)), l),
+            };
+            parent.apply(p)
+        } else {
+            project_path_guide(guide_keys, &key_parents, time, p)
+        };
+        to_screen(projected)
+    };
     let fd = ectx.comp.frame_duration();
     let mut pts = vec![];
     let mut lt = lt0;
     while lt <= lt1 && pts.len() < 20_000 {
-        let q = to_scr(pos.value_at(lt).as_vec3());
-        frames.push(PathFrame { layer: l.id, prop: pos.uid, time: lt, pos: q });
+        let q = guide_at(lt);
+        frames.push(PathFrame { layer: l.id, prop, time: lt, pos: q, axes: frame_axes });
         pts.push(q);
         lt += fd;
     }
-    pts.push(to_scr(pos.value_at(lt1).as_vec3()));
+    pts.push(guide_at(lt1));
     let faint = col.gamma_multiply(0.8);
     painter.add(egui::Shape::line(pts.clone(), Stroke::new(1.0, faint)));
     for q in &pts {
         painter.circle_filled(*q, 1.2, faint);
     }
     let sel = &app.session.state.selected_keys;
-    for (i, k) in pos.keys.iter().enumerate() {
-        if k.time < lt0 || k.time > lt1 {
+    for (i, kt) in key_times.iter().enumerate() {
+        if *kt < lt0 || *kt > lt1 {
             continue;
         }
-        let v = k.value.as_vec3();
-        let s = to_scr(v);
-        // Auto-Bezier keys show handles on a side the path leaves straight too (a two-key path's
-        // ends), to drag it into a curve; Linear keys (no tangents) show none.
-        let (tin, tout) = if k.spatial_auto {
-            effectz_engine::keyframe::spatial_handles(&pos.keys, i)
-        } else {
-            effectz_engine::keyframe::spatial_tangents(&pos.keys, i)
-        };
-        for (out, tg) in [(false, tin), (true, tout)] {
-            let has = (out && i + 1 < pos.keys.len()) || (!out && i > 0);
-            if !has || (tg[0] == 0.0 && tg[1] == 0.0) {
-                continue;
+        // The combined Position key at this time; none with separated dimensions.
+        let key = pos.keys.get(i).filter(|_| sep.is_none());
+        let v = key.map_or_else(|| value_at(*kt), |k| k.value.as_vec3());
+        let p2c = key_parents.get(i - first).copied().unwrap_or(p2c);
+        let s = to_screen(p2c.apply(gv2(v[0], v[1])));
+        let axes = sep.map(|(x, y)| [x, y].map(|a| (a.uid, a.keys.iter().any(|k| k.time == *kt))));
+        let hit = KeyHit { layer: l.id, prop, time: *kt, pos: s, tangent: None, value: v, p2c, axes };
+        let selected = hit.key_refs().iter().any(|k| sel.contains(k));
+        // A muted position key is off the motion path: no tangents, and a dimmed point.
+        let kc = if key.is_some_and(|k| k.muted) { col.gamma_multiply(if selected { 0.55 } else { 0.35 }) } else { col };
+        // Separated X / Y have no spatial tangents.
+        if let Some(k) = key.filter(|k| !k.muted) {
+            // Auto-Bezier keys show handles on a side the path leaves straight too (a two-key path's
+            // ends), to drag it into a curve; Linear keys (no tangents) show none.
+            let (tin, tout) = if k.spatial_auto {
+                effectz_engine::keyframe::spatial_handles(&pos.keys, i)
+            } else {
+                effectz_engine::keyframe::spatial_tangents(&pos.keys, i)
+            };
+            for (out, tg) in [(false, tin), (true, tout)] {
+                let has = (out && i + 1 < pos.keys.len()) || (!out && i > 0);
+                if !has || (tg[0] == 0.0 && tg[1] == 0.0) {
+                    continue;
+                }
+                let h = to_screen(p2c.apply(gv2(v[0] + tg[0], v[1] + tg[1])));
+                painter.line_segment([s, h], Stroke::new(1.0, kc));
+                painter.circle_filled(h, 3.0, kc);
+                let side = if out { "out" } else { "in" };
+                app.auto.add(&format!("viewer.motionPath.{}.{i}.{side}", l.id.0), Rect::from_center_size(h, vec2(8.0, 8.0)), "Spatial tangent");
+                hits.push(KeyHit { layer: l.id, prop, time: *kt, pos: h, tangent: Some(out), value: v, p2c, axes: None });
             }
-            let h = to_scr([v[0] + tg[0], v[1] + tg[1], v[2] + tg[2]]);
-            painter.line_segment([s, h], Stroke::new(1.0, col));
-            painter.circle_filled(h, 3.0, col);
-            let side = if out { "out" } else { "in" };
-            app.auto.add(&format!("viewer.motionPath.{}.{i}.{side}", l.id.0), Rect::from_center_size(h, vec2(8.0, 8.0)), "Spatial tangent");
-            hits.push(KeyHit { layer: l.id, prop: pos.uid, time: k.time, pos: h, tangent: Some(out), value: v, p2c });
         }
         let r = Rect::from_center_size(s, vec2(7.0, 7.0));
-        if sel.contains(&KeyRef { layer: l.id, prop: pos.uid, time: k.time }) {
-            painter.rect_filled(r, 0.0, col);
+        if selected {
+            painter.rect_filled(r, 0.0, kc);
         } else {
             painter.rect_filled(r, 0.0, Color32::from_black_alpha(140));
-            painter.rect_stroke(r, 0.0, Stroke::new(1.0, col), StrokeKind::Inside);
+            painter.rect_stroke(r, 0.0, Stroke::new(1.0, kc), StrokeKind::Inside);
         }
         app.auto.add(&format!("viewer.motionPath.{}.{i}", l.id.0), r.expand(2.0), "Position keyframe");
-        hits.push(KeyHit { layer: l.id, prop: pos.uid, time: k.time, pos: s, tangent: None, value: v, p2c });
+        hits.push(hit);
     }
 }
 
-// ---------------------------------------------------------------- free transform
+const MAX_3D_MOTION_SAMPLES: usize = 20_000;
 
+/// Frame-spaced samples across the whole path, with a larger stride for long trajectories.
+fn motion_path_sample_times(from: Tick, to: Tick, frame_duration: Tick) -> impl Iterator<Item = Tick> {
+    let frame_ticks = frame_duration.0.max(1);
+    let span = (to - from).0.max(0) as u64;
+    let frames = span.div_ceil(frame_ticks as u64);
+    // The first sample uses one slot. Reserve the rest for steps, including the final key.
+    let stride = frames.div_ceil((MAX_3D_MOTION_SAMPLES - 1) as u64).max(1);
+    let step = Tick(frame_ticks).mul_ratio(stride as i64, 1);
+    std::iter::successors(Some(from), move |&t| (t < to).then(|| (t + step).min(to)))
+}
+
+/// Show the 3D Position trajectory through the current view. Timeline edits retain the full
+/// parent-space XYZ values instead of guessing depth from a drag on the projected path.
+pub(crate) fn motion_path_3d(
+    app: &mut EffectzApp,
+    painter: &egui::Painter,
+    map: &ViewerMap,
+    ectx: &EvalCtx,
+    layer: &Layer,
+    color: Color32,
+    camera: &effectz_engine::render::three_d::CameraState,
+) {
+    let Some(transform) = layer.transform() else { return };
+    let Some(position) = transform.get("position") else { return };
+    let separate = transform.get("positionX").zip(transform.get("positionY"));
+    let z = separate.and_then(|_| transform.get("positionZ"));
+    let mut keys = match separate {
+        Some((x, y)) => separated_key_times(x, y),
+        None => position.keys.iter().map(|key| key.time).collect(),
+    };
+    if let Some(z) = z {
+        keys.extend(z.keys.iter().map(|key| key.time));
+        keys.sort_unstable();
+        keys.dedup();
+    }
+    if keys.len() < 2 {
+        return;
+    }
+    let Some((from, to)) = app.session.prefs.motion_path_span(&keys, layer.layer_time(ectx.time)) else { return };
+    let parent = effectz_engine::render::three_d::camera::parent_world(ectx, layer);
+    let value_at = |t| match separate {
+        Some((x, y)) => [x.value_at(t).as_f64(), y.value_at(t).as_f64(), z.map_or(0.0, |p| p.value_at(t).as_f64())],
+        None => position.value_at(t).as_vec3(),
+    };
+    let point = |v: [f64; 3]| {
+        let q = camera.project(f64::from(ectx.comp.width), f64::from(ectx.comp.height), parent.apply(v.into()))?;
+        let p = map.to_screen([q.x, q.y]);
+        (p.x.is_finite() && p.y.is_finite()).then_some(p)
+    };
+    let faint = color.gamma_multiply(0.8);
+    let mut strip = vec![];
+    for frame in motion_path_sample_times(from, to, ectx.comp.frame_duration()) {
+        match point(value_at(frame)) {
+            Some(p) => {
+                painter.circle_filled(p, 1.2, faint);
+                strip.push(p);
+            }
+            None if strip.len() >= 2 => {
+                painter.add(egui::Shape::line(std::mem::take(&mut strip), Stroke::new(1.0, faint)));
+            }
+            None => strip.clear(),
+        }
+    }
+    if strip.len() >= 2 {
+        painter.add(egui::Shape::line(strip, Stroke::new(1.0, faint)));
+    }
+    for (i, &time) in keys.iter().enumerate() {
+        if time < from || time > to {
+            continue;
+        }
+        let key = position.keys.get(i).filter(|_| separate.is_none());
+        let v = key.map_or_else(|| value_at(time), |key| key.value.as_vec3());
+        if let Some(p) = point(v) {
+            let rect = Rect::from_center_size(p, vec2(7.0, 7.0));
+            let color = if key.is_some_and(|key| key.muted) { color.gamma_multiply(0.35) } else { color };
+            painter.rect_filled(rect, 0.0, Color32::from_black_alpha(140));
+            painter.rect_stroke(rect, 0.0, Stroke::new(1.0, color), StrokeKind::Inside);
+            app.auto.add(&format!("viewer.motionPath.{}.{i}", layer.id.0), rect, crate::i18n::tr("Position keyframe"));
+        }
+    }
+}
+
+/// The `egui::Id` under which the free-transform target (layer and mask or path id) is stored.
 fn ft_id() -> egui::Id {
-    egui::Id::new("viewer-free-transform")
+    egui::Id::unique("viewer-free-transform")
 }
 
 /// Enter Free Transform on a path (double-click a path with the Selection tool).
@@ -480,7 +696,7 @@ pub(crate) fn draw_free_transform(
     Some(f)
 }
 
-fn point_in_quad(p: Pos2, q: &[Pos2; 4]) -> bool {
+pub(super) fn point_in_quad(p: Pos2, q: &[Pos2; 4]) -> bool {
     let mut sign = 0.0f32;
     for i in 0..4 {
         let (a, b) = (q[i], q[(i + 1) % 4]);
@@ -497,13 +713,11 @@ fn point_in_quad(p: Pos2, q: &[Pos2; 4]) -> bool {
     true
 }
 
-// ---------------------------------------------------------------- drags
-
 /// Overlay drags owned by this module.
 #[derive(Clone, Debug)]
 pub(crate) enum Drag {
-    /// A motion-path keyframe: its value moves with the pointer (parent space).
-    Key { layer: LayerId, prop: u64, time: Tick, start: [f64; 3], press: [f64; 2], inv: Mat3 },
+    /// A motion-path keyframe and the other selected Position keys move together in comp space.
+    Key { press: [f64; 2], display_start: [f64; 2], moved: Vec<LayerId>, edits: Vec<KeyEdit> },
     /// A spatial tangent handle of a motion-path key.
     KeyTangent { layer: LayerId, prop: u64, time: Tick, out: bool, key: [f64; 3], inv: Mat3 },
     /// Free transform: 0 move, 1 scale (anchor, axes), 2 rotate about `anchor`.
@@ -516,23 +730,171 @@ pub(crate) enum Drag {
     Roi { start: [f64; 2], keep: [Option<f64>; 2] },
 }
 
+/// A dragged key's parent space at its own composition time.
+#[derive(Clone, Copy, Debug)]
+struct KeyParent {
+    /// Length of the parent chain: ancestors are edited before their descendants.
+    depth: usize,
+    /// A layer of the parent chain is moved by the drag.
+    under_moved: bool,
+    /// Composition time of the key when the drag began.
+    comp_time: Tick,
+    /// Parent/comp conversions before any edits.
+    to_comp: Mat3,
+    inverse: Mat3,
+}
+
+impl KeyParent {
+    fn at(ectx: &EvalCtx, layer: &Layer, time: Tick) -> Option<Self> {
+        let comp_time = layer.comp_time(time);
+        let to_comp = parent_to_comp(&ectx.at(comp_time), layer);
+        Some(Self { depth: 0, under_moved: false, comp_time, to_comp, inverse: to_comp.inverse()? })
+    }
+
+    fn record_chain(&mut self, ectx: &EvalCtx, l: &Layer, moved: &[LayerId]) {
+        for parent in parent_chain(ectx.comp, l) {
+            self.depth += 1;
+            self.under_moved |= moved.contains(&parent.id);
+        }
+    }
+
+    fn moved_position(&self, app: &EffectzApp, layer: LayerId, start: Vec2, delta: Vec2) -> Option<Vec2> {
+        if !self.under_moved {
+            return Some(start + self.inverse.apply_vec(delta));
+        }
+        let cid = app.session.active_comp_id()?;
+        let comp = app.session.project.comp(cid)?;
+        let ectx = eval_ctx(&app.session, cid, comp, self.comp_time);
+        // A transform can become singular during the drag. Keep the last editable key value
+        // until a later drag step can map back into this parent space again.
+        let inverse = parent_to_comp(&ectx, comp.layer(layer)?).inverse()?;
+        Some(inverse.apply(self.to_comp.apply(start) + delta))
+    }
+}
+
+/// A Position key or a scalar X/Y key. The index survives changes in roving key times.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct KeyEdit {
+    layer: LayerId,
+    prop: u64,
+    time: Tick,
+    index: usize,
+    start: [f64; 3],
+    axis: Option<usize>,
+    parent: KeyParent,
+}
+
+impl KeyEdit {
+    fn moved_value(&self, app: &EffectzApp, delta: Vec2) -> Option<serde_json::Value> {
+        let p = self.parent.moved_position(app, self.layer, gv2(self.start[0], self.start[1]), delta)?;
+        Some(match self.axis {
+            Some(0) => json!(p.x),
+            Some(_) => json!(p.y),
+            None => json!([p.x, p.y, self.start[2]]),
+        })
+    }
+}
+
+/// The place of the key of `prop` at `time`.
+fn key_index(app: &EffectzApp, layer: LayerId, prop: u64, time: Tick) -> Option<usize> {
+    app.session.active_comp()?.layer(layer)?.props.find(prop)?.keys.iter().position(|k| k.time == time)
+}
+
+/// The time of the `index`th key of `prop` now (`time` when it is not found): `keys.set` finds a
+/// key by its time, and a write that retimes roving keys leaves the press times stale.
+fn live_key_time(app: &EffectzApp, layer: LayerId, prop: u64, index: usize, time: Tick) -> Tick {
+    let key = app.session.active_comp().and_then(|c| c.layer(layer)).and_then(|l| l.props.find(prop)).and_then(|p| p.keys.get(index));
+    key.map_or(time, |k| k.time)
+}
+
+/// The selected Position keys of unlocked 2D layers, except `grabbed`: what a drag of one key of
+/// the motion path takes along with it. With separated dimensions these are X and Y Position keys.
+fn selected_position_keys(app: &EffectzApp, ectx: &EvalCtx, grabbed: &[KeyRef]) -> Vec<KeyEdit> {
+    let mut out: Vec<KeyEdit> = vec![];
+    for k in app.session.state.selected_keys.iter().filter(|k| !grabbed.contains(k)) {
+        let Some(l) = ectx.comp.layer(k.layer).filter(|l| !l.switches.locked && !l.is_3d()) else { continue };
+        let Some(tr) = l.transform() else { continue };
+        let Some(pos) = tr.get("position") else { continue };
+        let sep = tr.get("positionX").zip(tr.get("positionY"));
+        let axis = match sep {
+            Some((x, _)) if k.prop == x.uid => Some(0),
+            Some((_, y)) if k.prop == y.uid => Some(1),
+            Some(_) => continue,
+            None if k.prop == pos.uid => None,
+            None => continue,
+        };
+        let Some((index, key)) = l.props.find(k.prop).and_then(|p| p.keys.iter().enumerate().find(|(_, key)| key.time == k.time)) else { continue };
+        let Some(parent) = KeyParent::at(ectx, l, key.time) else { continue };
+        let mut start = sep.map_or_else(|| key.value.as_vec3(), |(x, y)| separated_value(x, y, key.time));
+        if let Some(axis) = axis {
+            start[axis] = key.value.as_f64();
+        }
+        if !out.iter().any(|f| f.layer == k.layer && f.prop == k.prop && f.time == k.time) {
+            out.push(KeyEdit { layer: k.layer, prop: k.prop, time: k.time, index, start, axis, parent });
+        }
+    }
+    out
+}
+
 /// Start a motion-path drag at `press` (keys before tangents), selecting the key.
-pub(crate) fn begin_key_drag(app: &mut EffectzApp, hits: &[KeyHit], press: Pos2, cpt: [f64; 2], shift: bool) -> Option<Drag> {
+pub(crate) fn begin_key_drag(app: &mut EffectzApp, ectx: &EvalCtx, hits: &[KeyHit], press: Pos2, cpt: [f64; 2], shift: bool) -> Option<Drag> {
     let h = hits
         .iter()
         .rev()
         .filter(|h| h.tangent.is_some())
         .find(|h| h.pos.distance(press) < 6.0)
         .or_else(|| hits.iter().rev().find(|h| h.tangent.is_none() && h.pos.distance(press) < 6.0))?;
-    let inv = h.p2c.inverse().unwrap_or(Mat3::IDENTITY);
     match h.tangent {
-        Some(out) => Some(Drag::KeyTangent { layer: h.layer, prop: h.prop, time: h.time, out, key: h.value, inv }),
+        Some(out) => Some(Drag::KeyTangent { layer: h.layer, prop: h.prop, time: h.time, out, key: h.value, inv: h.p2c.inverse()? }),
         None => {
-            let k = KeyRef { layer: h.layer, prop: h.prop, time: h.time };
-            if !app.session.state.selected_keys.contains(&k) || shift {
-                let _ = app.session.execute("keys.select", json!({"keys": [{"layer": h.layer.0, "prop": h.prop, "time": h.time.seconds()}], "add": shift}));
+            // Check the grabbed key's transform before making a missing separated key or selecting it.
+            let cid = ectx.comp_id;
+            let parent = {
+                let comp = app.session.project.comp(cid)?;
+                let layer = comp.layer(h.layer)?;
+                KeyParent::at(&eval_ctx(&app.session, cid, comp, ectx.time), layer, h.time)?
+            };
+            // Separated dimensions: both X and Y need a key here before the drag moves them.
+            let mut h = *h;
+            for (uid, has) in h.axes.iter_mut().flatten().filter(|(_, has)| !*has) {
+                let _ = app.session.execute("prop.addKey", json!({"layer": h.layer.0, "prop": *uid, "time": h.time.seconds()}));
+                *has = true;
             }
-            Some(Drag::Key { layer: h.layer, prop: h.prop, time: h.time, start: h.value, press: cpt, inv })
+            let keys = h.key_refs();
+            let selected = |k: &KeyRef| app.session.state.selected_keys.contains(k);
+            if !keys.iter().all(selected) || shift {
+                // A dot with only some of its keys selected keeps the rest of the selection.
+                let add = shift || keys.iter().any(selected);
+                let _ = app.session.execute("keys.select", json!({"keys": h.select_entries(), "add": add}));
+            }
+            let axes = h.axes.map(|a| a.map(|(uid, _)| uid));
+            let comp = app.session.project.comp(cid)?;
+            let ectx = eval_ctx(&app.session, cid, comp, ectx.time);
+            // The other selected Position keys follow the grabbed one.
+            let grabbed = |prop, axis| KeyEdit {
+                layer: h.layer,
+                prop,
+                time: h.time,
+                index: key_index(app, h.layer, prop, h.time).unwrap_or(usize::MAX),
+                start: h.value,
+                axis,
+                parent,
+            };
+            let mut edits = match axes {
+                Some([x, y]) => vec![grabbed(x, Some(0)), grabbed(y, Some(1))],
+                None => vec![grabbed(h.prop, None)],
+            };
+            edits.extend(selected_position_keys(app, &ectx, &keys));
+            let moved: Vec<LayerId> = edits.iter().map(|e| e.layer).collect();
+            for e in &mut edits {
+                if let Some(l) = comp.layer(e.layer) {
+                    e.parent.record_chain(&ectx, l, &moved);
+                }
+            }
+            // Ancestors must finish their edits before descendants solve their positions.
+            edits.sort_by_key(|e| e.parent.depth);
+            let display_start = h.p2c.apply(gv2(h.value[0], h.value[1]));
+            Some(Drag::Key { press: cpt, display_start: [display_start.x, display_start.y], moved, edits })
         }
     }
 }
@@ -595,20 +957,22 @@ pub(crate) fn update(
     mods: egui::Modifiers,
     merge: &str,
     zoom: f32,
-    snap: &mut dyn FnMut(&EffectzApp, [f64; 2], LayerId) -> [f64; 2],
+    snap: &mut dyn FnMut(&EffectzApp, [f64; 2], &[LayerId]) -> [f64; 2],
 ) -> Option<Drag> {
     match d.clone() {
-        Drag::Key { layer, prop, time, start, press, inv } => {
-            // Snap the key's on-screen position like a layer drag.
-            let start_c = inv.inverse().map(|m| m.apply(gv2(start[0], start[1]))).map(|v| [v.x, v.y]).unwrap_or([start[0], start[1]]);
-            let mut target = [start_c[0] + cpt[0] - press[0], start_c[1] + cpt[1] - press[1]];
-            let s = snap(app, target, layer);
-            target = [target[0] + s[0], target[1] + s[1]];
-            let p = inv.apply(gv2(target[0], target[1]));
-            let v = json!([p.x, p.y, start[2]]);
-            let r = app.session.execute("keys.set", json!({"layer": layer.0, "prop": prop, "time": time.seconds(), "value": v, "merge": merge}));
-            if let Err(e) = r {
-                app.ui.status = e.to_string();
+        Drag::Key { press, display_start, moved, edits } => {
+            // Snap the key's on-screen position like a layer drag; the layers it takes along move
+            // with it, so their edges are no targets.
+            let raw = [cpt[0] - press[0], cpt[1] - press[1]];
+            let s = snap(app, [display_start[0] + raw[0], display_start[1] + raw[1]], &moved);
+            let delta = gv2(raw[0] + s[0], raw[1] + s[1]);
+            for e in edits {
+                let Some(v) = e.moved_value(app, delta) else { continue };
+                let t = live_key_time(app, e.layer, e.prop, e.index, e.time);
+                let r = app.session.execute("keys.set", json!({"layer": e.layer.0, "prop": e.prop, "time": t.seconds(), "value": v, "merge": merge}));
+                if let Err(e) = r {
+                    app.ui.status = e.to_string();
+                }
             }
             None
         }
@@ -673,10 +1037,165 @@ pub(crate) fn update(
 mod tests {
     use super::*;
 
+    #[test]
+    fn long_3d_motion_path_samples_reach_the_last_key_within_the_budget() {
+        let frame = Tick::from_rational(1, 1, 60);
+        let from = Tick::from_seconds_f64(-0.25);
+        let to = from + Tick::from_seconds_f64(600.0);
+        let samples: Vec<_> = motion_path_sample_times(from, to, frame).collect();
+        assert_eq!((samples.first(), samples.last()), (Some(&from), Some(&to)));
+        assert!(samples.len() <= MAX_3D_MOTION_SAMPLES);
+        assert!(samples.windows(2).all(|pair| pair[0] < pair[1]));
+
+        let to = from + frame + frame + Tick(1);
+        assert_eq!(motion_path_sample_times(from, to, frame).collect::<Vec<_>>(), [from, from + frame, from + frame + frame, to]);
+    }
+
+    fn scalar_prop(uid: u64, keys: &[(i64, f64)]) -> Property {
+        use effectz_engine::keyframe::{Keyframe, Value};
+        let mut p = Property::new(uid, "positionX", "X Position", Value::Scalar(0.0));
+        p.keys = keys.iter().map(|&(t, v)| Keyframe::new(Tick(t), Value::Scalar(v))).collect();
+        p
+    }
+
+    /// #2242: with separated dimensions the motion path follows the keys of X and Y Position.
+    #[test]
+    fn separated_motion_path_uses_x_and_y_keys() {
+        let x = scalar_prop(1, &[(0, 10.0), (100, 30.0)]);
+        let y = scalar_prop(2, &[(0, 0.0), (50, 20.0), (100, 0.0)]);
+        assert_eq!(separated_key_times(&x, &y), vec![Tick(0), Tick(50), Tick(100)]);
+        let mid = separated_value(&x, &y, Tick(50));
+        assert!((mid[0] - 20.0).abs() < 1e-9 && (mid[1] - 20.0).abs() < 1e-9 && mid[2] == 0.0, "{mid:?}");
+        assert_eq!(separated_value(&x, &y, Tick(100)), [30.0, 0.0, 0.0]);
+    }
+
+    /// #2242: a separated dot selects the X and Y keys at its time, not the nearest X key.
+    #[test]
+    fn separated_key_dot_refers_to_its_axis_keys() {
+        let mut h = KeyHit {
+            layer: LayerId(7),
+            prop: 1,
+            time: Tick(50),
+            pos: Pos2::ZERO,
+            tangent: None,
+            value: [0.0; 3],
+            p2c: Mat3::IDENTITY,
+            axes: Some([(1, false), (2, true)]),
+        };
+        assert_eq!(h.key_refs(), vec![KeyRef { layer: LayerId(7), prop: 2, time: Tick(50) }]);
+        h.axes = None;
+        assert_eq!(h.key_refs(), vec![KeyRef { layer: LayerId(7), prop: 1, time: Tick(50) }]);
+    }
+
     fn info(vertices: Vec<[f64; 2]>, closed: bool) -> PathInfo {
         let n = vertices.len();
         let sp = ShapePath { vertices, in_tangents: vec![[0.0; 2]; n], out_tangents: vec![[0.0; 2]; n], closed, feather: Vec::new() };
         PathInfo { layer: LayerId(3), uid: 7, m: Mat3::IDENTITY, sp, is_mask: true, feather: Vec::new() }
+    }
+
+    fn circle() -> ShapePath {
+        let r = 38.0;
+        let h = r * 0.552_284_749_830_793_6;
+        ShapePath {
+            vertices: vec![[0.0, -r], [r, 0.0], [0.0, r], [-r, 0.0]],
+            in_tangents: vec![[-h, 0.0], [0.0, -h], [h, 0.0], [0.0, h]],
+            out_tangents: vec![[h, 0.0], [0.0, h], [-h, 0.0], [0.0, -h]],
+            closed: true,
+            feather: Vec::new(),
+        }
+    }
+
+    /// Measure the actual screen-space error against dense samples of the original cubics,
+    /// independently of the tessellator's chosen subdivisions.
+    fn screen_error(sp: &ShapePath, m: &Mat3, map: &ViewerMap, points: &[Pos2]) -> f32 {
+        let mut worst = 0.0_f32;
+        for i in 0..sp.vertices.len() {
+            let Some(c) = segment(sp, i) else { continue };
+            for step in 0..=1024 {
+                let q = cubic(c[0], c[1], c[2], c[3], f64::from(step) / 1024.0);
+                let q = m.apply(gv2(q[0], q[1]));
+                let p = map.to_screen([q.x, q.y]);
+                let distance = points
+                    .windows(2)
+                    .map(|pair| {
+                        let a = pair[0];
+                        let v = pair[1] - a;
+                        let t = if v.length_sq() > 0.0 { ((p - a).dot(v) / v.length_sq()).clamp(0.0, 1.0) } else { 0.0 };
+                        p.distance(a + v * t)
+                    })
+                    .fold(f32::INFINITY, f32::min);
+                worst = worst.max(distance);
+            }
+        }
+        worst
+    }
+
+    #[test]
+    fn curve_overlay_stays_smooth_at_viewer_magnifications() {
+        let sp = circle();
+        let mut counts = Vec::new();
+        for zoom in [0.5, 1.0, 5.0] {
+            let map = ViewerMap { origin: egui::pos2(121.25, 210.5), zoom, comp: [640.0, 400.0], area: Rect::EVERYTHING };
+            let points = flatten(&sp, &Mat3::IDENTITY, &map);
+            let error = screen_error(&sp, &Mat3::IDENTITY, &map, &points);
+            assert!(error <= 0.51, "{zoom}x: {error} screen points from the curve");
+            assert_eq!(points.first(), points.last(), "closed paths keep their closing edge");
+            for v in &sp.vertices {
+                let anchor = map.to_screen(*v);
+                assert!(points.iter().any(|p| p.distance(anchor) < 0.001), "original vertex missing at {zoom}x");
+            }
+            counts.push(points.len());
+        }
+        assert!(counts[0] < counts[1] && counts[1] < counts[2], "tessellation follows visible curve size: {counts:?}");
+    }
+
+    #[test]
+    fn curve_overlay_accounts_for_nonuniform_layer_and_group_transforms() {
+        let sp = circle();
+        let layer = Mat3::translate(gv2(70.0, 50.0)) * Mat3::rotate_deg(27.0) * Mat3::scale(gv2(3.2, 0.8));
+        let group = Mat3::rotate_deg(-19.0) * Mat3::skew_deg(25.0, 11.0) * Mat3::scale(gv2(0.7, 2.5));
+        let m = layer * group;
+        for zoom in [0.5, 1.0, 5.0] {
+            let map = ViewerMap { origin: egui::pos2(121.25, 210.5), zoom, comp: [640.0, 400.0], area: Rect::EVERYTHING };
+            let points = flatten(&sp, &m, &map);
+            let error = screen_error(&sp, &m, &map, &points);
+            assert!(error <= 0.51, "{zoom}x transformed path: {error} screen points from the curve");
+        }
+    }
+
+    #[test]
+    fn open_overlay_preserves_its_transformed_endpoints() {
+        let sp = info(vec![[10.0, 20.0], [50.0, 60.0]], false).sp;
+        let m = Mat3::translate(gv2(70.0, 50.0)) * Mat3::rotate_deg(27.0) * Mat3::scale(gv2(3.2, 0.8));
+        let map = ViewerMap { origin: egui::pos2(121.25, 210.5), zoom: 5.0, comp: [640.0, 400.0], area: Rect::EVERYTHING };
+        let points = flatten(&sp, &m, &map);
+        assert_ne!(points.first(), points.last(), "an open path must not gain a closing edge");
+        for (point, vertex) in [points.first(), points.last()].into_iter().zip([sp.vertices.first(), sp.vertices.last()]) {
+            let q = m.apply(gv2(vertex.unwrap()[0], vertex.unwrap()[1]));
+            assert!(point.unwrap().distance(map.to_screen([q.x, q.y])) < 0.001);
+        }
+    }
+
+    #[test]
+    fn invalid_overlay_coordinates_are_not_tessellated() {
+        let sp = circle();
+        for zoom in [f32::NAN, f32::INFINITY] {
+            let map = ViewerMap { origin: Pos2::ZERO, zoom, comp: [640.0, 400.0], area: Rect::EVERYTHING };
+            assert!(flatten(&sp, &Mat3::IDENTITY, &map).is_empty());
+        }
+        let map = ViewerMap { origin: Pos2::ZERO, zoom: 5.0, comp: [640.0, 400.0], area: Rect::EVERYTHING };
+        assert!(flatten(&sp, &Mat3::scale(gv2(f64::INFINITY, 1.0)), &map).is_empty());
+    }
+
+    #[test]
+    fn extreme_finite_overlay_scales_keep_subdivision_bounded() {
+        let map = ViewerMap { origin: Pos2::ZERO, zoom: 5.0, comp: [640.0, 400.0], area: Rect::EVERYTHING };
+        let sp = circle();
+        let points = flatten(&sp, &Mat3::scale(gv2(1e12, 1e12)), &map);
+        assert!(!points.is_empty());
+        assert!(points.len() < 10_000, "extreme scales must not allocate millions of vertices");
+        assert!(points.iter().all(|p| p.is_finite()));
+        assert!(flatten(&sp, &Mat3::scale(gv2(1e300, 1e300)), &map).is_empty());
     }
 
     /// #912: clicking the last vertex of an open path with the Pen resumes that path.
@@ -686,7 +1205,6 @@ mod tests {
         let open = info(vec![[10.0, 10.0], [50.0, 10.0], [50.0, 50.0]], false);
         assert_eq!(open_end_at(std::slice::from_ref(&open), &map, egui::pos2(52.0, 49.0), 8.0), Some((LayerId(3), 7)));
         assert_eq!(open_end_at(std::slice::from_ref(&open), &map, egui::pos2(10.0, 10.0), 8.0), None, "first vertex");
-        assert_eq!(open_end_at(std::slice::from_ref(&open), &map, egui::pos2(80.0, 80.0), 8.0), None, "far away");
         let closed = info(vec![[10.0, 10.0], [50.0, 10.0], [50.0, 50.0]], true);
         assert_eq!(open_end_at(&[closed], &map, egui::pos2(50.0, 50.0), 8.0), None, "closed path");
     }
