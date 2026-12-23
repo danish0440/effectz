@@ -16,10 +16,15 @@ path = "src/main.rs"
 effectz-engine = { workspace = true }
 effectz-host = { workspace = true }
 effectz-automation = { workspace = true }
+# `mcp`'s closed-app choice and the launcher of the desktop app beside the CLI.
+craft-control = { workspace = true, features = ["agents"] }
 effectz-ui-egui = { workspace = true }
 effectz-render = { workspace = true }
 effectz-gpu = { workspace = true }
 effectz-time = { workspace = true }
+effectz-track = { workspace = true }
+effectz-segment = { workspace = true }
+effectz-sam2 = { workspace = true }
 serde_json = { workspace = true }
 image = { workspace = true }
 cpu-time = "1"
