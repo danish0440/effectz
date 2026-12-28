@@ -28,7 +28,7 @@ fn fxn_div4(a: vec4<f32>, b: vec4<f32>) -> vec4<f32> {
 // util::unpremul: (straight colour, alpha).
 fn fxn_unpremul(p: vec4<f32>) -> vec4<f32> {
     if (p.w > 1e-6) {
-        return vec4<f32>(p.xyz / p.w, p.w);
+        return vec4<f32>(unpremul_rgb(p.xyz, p.w), p.w);
     }
     return vec4<f32>(0.0, 0.0, 0.0, max(p.w, 0.0));
 }
@@ -82,69 +82,6 @@ fn fxn_median(@builtin(global_invocation_id) gid: vec3<u32>) {
     textureStore(out, p, vec4<f32>(data[level.x], data[level.y], data[level.z], data[level.w]));
 }
 
-// The same median for large radii, as the CPU computes it: a sliding 512-bin histogram per
-// channel (Huang). One invocation per row segment of u[0].y pixels: it fills the histogram for
-// the segment's first window, then slides right one column at a time (remove the column
-// leaving, add the one entering) and moves each channel's median by the counts below it.
-// u[0] = (r, segment length); dispatched over (rows, segments) with 64 × 1 workgroups.
-// data = the 512 CPU-rounded level / 511 values.
-@compute @workgroup_size(64, 1)
-fn fxn_median_huang(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let dims = out_dims();
-    let y = i32(gid.x);
-    let seg = i32(P.u[0].y);
-    let x0 = i32(gid.y) * seg;
-    if (y >= dims.y || x0 >= dims.x) {
-        return;
-    }
-    let x1 = min(x0 + seg, dims.x);
-    let r = i32(P.u[0].x);
-    let half = u32((2 * r + 1) * (2 * r + 1) / 2);
-    var hist: array<u32, 2048>;
-    for (var dy = -r; dy <= r; dy++) {
-        for (var dx = -r; dx <= r; dx++) {
-            let v = vec4<u32>(tex_get_clamped(src, x0 + dx, y + dy));
-            hist[v.x] += 1u;
-            hist[512u + v.y] += 1u;
-            hist[1024u + v.z] += 1u;
-            hist[1536u + v.w] += 1u;
-        }
-    }
-    // Per channel: the median level and the count of values below it.
-    var med = vec4<u32>(0u);
-    var lt = vec4<u32>(0u);
-    for (var x = x0; x < x1; x++) {
-        if (x > x0) {
-            for (var dy = -r; dy <= r; dy++) {
-                let o = vec4<u32>(tex_get_clamped(src, x - 1 - r, y + dy));
-                let n = vec4<u32>(tex_get_clamped(src, x + r, y + dy));
-                for (var c = 0u; c < 4u; c++) {
-                    hist[c * 512u + o[c]] -= 1u;
-                    if (o[c] < med[c]) {
-                        lt[c] -= 1u;
-                    }
-                    hist[c * 512u + n[c]] += 1u;
-                    if (n[c] < med[c]) {
-                        lt[c] += 1u;
-                    }
-                }
-            }
-        }
-        for (var c = 0u; c < 4u; c++) {
-            let base = c * 512u;
-            while (lt[c] > half) {
-                med[c] -= 1u;
-                lt[c] -= hist[base + med[c]];
-            }
-            while (lt[c] + hist[base + med[c]] <= half) {
-                lt[c] += hist[base + med[c]];
-                med[c] += 1u;
-            }
-        }
-        textureStore(out, vec2<i32>(x, y), vec4<f32>(data[med.x], data[med.y], data[med.z], data[med.w]));
-    }
-}
-
 // noise::median_px.
 fn fxn_median_px(o: vec4<f32>, m: vec4<f32>, on_alpha: bool) -> vec4<f32> {
     if (on_alpha) {
@@ -154,7 +91,13 @@ fn fxn_median_px(o: vec4<f32>, m: vec4<f32>, on_alpha: bool) -> vec4<f32> {
     if (m.w <= 1e-4) {
         return o;
     }
-    return vec4<f32>(min(fxn_div4(m, vec4<f32>(m.w)).xyz, vec3<f32>(1.0)) * o.w, o.w);
+    var straight_rgb: vec3<f32>;
+    if (unpremul_needs_scaling(m.xyz, m.w)) {
+        straight_rgb = unpremul_rgb(m.xyz, m.w);
+    } else {
+        straight_rgb = fxn_div4(m, vec4<f32>(m.w)).xyz;
+    }
+    return vec4<f32>(min(straight_rgb, vec3<f32>(1.0)) * o.w, o.w);
 }
 
 // src = the layer, aux = the median. u[0] = (mode, operate on alpha): 0 Median, 1 Dust &
@@ -237,7 +180,7 @@ fn fxn_edge(@builtin(global_invocation_id) gid: vec3<u32>) {
         o = acc / wsum;
     }
     if (P.u[1].x != 0u && o.w > 0.0) {
-        let l = luminance(o.xyz / o.w);
+        let l = luminance(unpremul_rgb(o.xyz, o.w));
         o = vec4<f32>(vec3<f32>(l * o.w), o.w);
     }
     textureStore(out, p, o);
@@ -282,13 +225,14 @@ fn fxn_unsharp(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     var o = textureLoad(src, p, 0);
     let bl = textureLoad(aux, p, 0);
+    var ch = array<f32, 3>(o.x, o.y, o.z);
     for (var c = 0; c < 3; c++) {
-        let d = o[c] - bl[c];
+        let d = ch[c] - bl[c];
         if (abs(d) * 255.0 >= P.f[0].y) {
-            o[c] = max(o[c] + d * P.f[0].x, 0.0);
+            ch[c] = max(ch[c] + d * P.f[0].x, 0.0);
         }
     }
-    textureStore(out, p, o);
+    textureStore(out, p, vec4<f32>(ch[0], ch[1], ch[2], o.w));
 }
 
 // ---------------------------------------------------------------- planes
@@ -303,12 +247,13 @@ fn fxn_pick(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     var o = textureLoad(src, p, 0);
     let a = textureLoad(aux, p, 0);
+    var ch = array<f32, 4>(o.x, o.y, o.z, o.w);
     for (var c = 0; c < 4; c++) {
         if (P.u[1][c] != 0u) {
-            o[c] = select(a[c], a.w, P.u[0].x == 1u);
+            ch[c] = select(a[c], a.w, P.u[0].x == 1u);
         }
     }
-    textureStore(out, p, o);
+    textureStore(out, p, vec4<f32>(ch[0], ch[1], ch[2], ch[3]));
 }
 
 // Channel Blur's result: src = blurred premultiplied channels, aux = the alpha blurred like
@@ -321,14 +266,14 @@ fn fxn_cblur_out(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     let v = textureLoad(src, p, 0);
     let ba = textureLoad(aux, p, 0);
-    var s = vec3<f32>(0.0);
+    var s = array<f32, 3>(0.0, 0.0, 0.0);
     for (var c = 0; c < 3; c++) {
         if (ba[c] > 1e-6) {
             s[c] = v[c] / ba[c];
         }
     }
     let a = clamp(ba.w, 0.0, 1.0);
-    textureStore(out, p, vec4<f32>(s * a, a));
+    textureStore(out, p, vec4<f32>(vec3<f32>(s[0], s[1], s[2]) * a, a));
 }
 
 // Straight colour planes with the raw alpha (Minimax).
@@ -377,7 +322,7 @@ fn fxn_morph(@builtin(global_invocation_id) gid: vec3<u32>) {
         lo = min(lo, v);
         hi = max(hi, v);
     }
-    var o = centre;
+    var o = array<f32, 4>(centre.x, centre.y, centre.z, centre.w);
     for (var c = 0; c < 4; c++) {
         if (P.u[1][c] == 0u) {
             o[c] = lo[c];
@@ -385,7 +330,7 @@ fn fxn_morph(@builtin(global_invocation_id) gid: vec3<u32>) {
             o[c] = hi[c];
         }
     }
-    textureStore(out, p, o);
+    textureStore(out, p, vec4<f32>(o[0], o[1], o[2], o[3]));
 }
 
 // Crop: out(p) = src(p + u[0].xy).
@@ -470,11 +415,13 @@ fn fxn_echo(@builtin(global_invocation_id) gid: vec3<u32>) {
         case 3u: {
             acc = acc + q - acc * q;
         }
+        // Composite In Back: each echo over what is there (time_fx.rs echo).
         case 4u: {
-            acc += q * (1.0 - acc.w);
-        }
-        case 5u: {
             acc = q + acc * (1.0 - q.w);
+        }
+        // Composite In Front: each echo behind what is there.
+        case 5u: {
+            acc += q * (1.0 - acc.w);
         }
         default: {
             acc += q;
@@ -483,7 +430,7 @@ fn fxn_echo(@builtin(global_invocation_id) gid: vec3<u32>) {
     textureStore(out, p, acc);
 }
 
-// Echo's finish. u[0].x = operator; f[0].x = number of frames.
+// Echo's finish. u[0].x = operator. Blend sums like Add (time_fx.rs echo), so nothing divides.
 @compute @workgroup_size(16, 16)
 fn fxn_echo_fin(@builtin(global_invocation_id) gid: vec3<u32>) {
     let p = fxn_pixel(gid);
@@ -492,9 +439,6 @@ fn fxn_echo_fin(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     let op = P.u[0].x;
     var acc = textureLoad(src, p, 0);
-    if (op == 6u) {
-        acc = acc / P.f[0].x;
-    }
     if (op == 2u && acc.x == FXN_MAX) {
         acc = vec4<f32>(0.0);
     }
@@ -529,16 +473,19 @@ fn fxn_slice(ix: i32, iy: i32, iz: i32, tx: f32, ty: f32, seed: u32, nt: u32) ->
 }
 
 // noise3::typed_noise.
-fn fxn_typed_noise(x: f32, y: f32, z: f32, seed: u32, nt: u32) -> f32 {
+fn fxn_typed_noise(x_in: f32, y_in: f32, z_in: f32, seed: u32, nt: u32) -> f32 {
     if (nt == 2u) {
-        return soft_linear_noise(x, y, z, seed);
+        return soft_linear_noise(x_in, y_in, z_in, seed);
     }
+    let x = lattice_coordinate(x_in);
+    let y = lattice_coordinate(y_in);
+    let z = lattice_coordinate(z_in);
     let x0 = floor(x);
     let y0 = floor(y);
     let z0 = floor(z);
     let tx = x - x0;
     let ty = y - y0;
-    let fz = fade(z - z0);
+    let fz = z - z0;
     let a = fxn_slice(i32(x0), i32(y0), i32(z0), tx, ty, seed, nt);
     let b = fxn_slice(i32(x0), i32(y0), i32(z0) + 1, tx, ty, seed, nt);
     return a + (b - a) * fz;
@@ -614,8 +561,8 @@ fn fxn_fractal(@builtin(global_invocation_id) gid: vec3<u32>) {
             u = u2;
         }
         let f = data[o + 4u];
-        u = u * f;
-        v = v * f;
+        u = scaled_lattice_coordinate(u, f);
+        v = scaled_lattice_coordinate(v, f);
         let z = data[o + 8u];
         let seed = P.u[0].w + oi;
         if (kind >= 4u && kind <= 6u) {
@@ -854,12 +801,13 @@ fn fxn_rg_unsharp(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     var v = textureLoad(src, p, 0);
     let l = textureLoad(aux, p, 0);
+    var ch = array<f32, 3>(v.x, v.y, v.z);
     for (var c = 0; c < 3; c++) {
-        if (abs(v[c] - l[c]) > P.f[0].y) {
-            v[c] = v[c] + (v[c] - l[c]) * P.f[0].x;
+        if (abs(ch[c] - l[c]) > P.f[0].y) {
+            ch[c] = ch[c] + (ch[c] - l[c]) * P.f[0].x;
         }
     }
-    textureStore(out, p, v);
+    textureStore(out, p, vec4<f32>(ch[0], ch[1], ch[2], v.w));
 }
 
 // Remove Grain's result: colour clamped to 0..alpha (alpha from aux = the original); with
