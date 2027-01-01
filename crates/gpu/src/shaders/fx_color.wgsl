@@ -7,7 +7,7 @@
 // util::unpremul: straight colour (0 when alpha ≤ 1e-6).
 fn fxc_unpremul(px: vec4<f32>) -> vec3<f32> {
     if (px.w > 1e-6) {
-        return px.xyz / px.w;
+        return unpremul_rgb(px.xyz, px.w);
     }
     return vec3<f32>(0.0);
 }
@@ -75,36 +75,86 @@ fn fxc_colorama_phase(c: vec3<f32>, a: f32, mode: u32) -> f32 {
 // Selective Color range weights (color2::sc_weights).
 fn fxc_sc_weights(c0: vec3<f32>) -> array<f32, 9> {
     let c = clamp(c0, vec3<f32>(0.0), vec3<f32>(1.0));
-    // Stable descending sort of the channel indices.
-    var idx = vec3<u32>(0u, 1u, 2u);
-    for (var i = 1u; i < 3u; i++) {
-        var j = i;
-        while (j > 0u && c[idx[j]] > c[idx[j - 1u]]) {
-            let t = idx[j];
-            idx[j] = idx[j - 1u];
-            idx[j - 1u] = t;
-            j--;
-        }
+    // Stable descending sort of the channel indices. A three-element sort written out: FXC
+    // cannot use a dynamically indexed array as an l-value (X3500, #613).
+    var i0 = 0u;
+    var i1 = 1u;
+    var i2 = 2u;
+    if (c[i1] > c[i0]) {
+        let t = i0;
+        i0 = i1;
+        i1 = t;
     }
-    let mx = c[idx.x];
-    let md = c[idx.y];
-    let mn = c[idx.z];
+    if (c[i2] > c[i1]) {
+        let t = i1;
+        i1 = i2;
+        i2 = t;
+    }
+    if (c[i1] > c[i0]) {
+        let t = i0;
+        i0 = i1;
+        i1 = t;
+    }
+    let mx = c[i0];
+    let md = c[i1];
+    let mn = c[i2];
     var w = array<f32, 9>(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
     var prim = array<u32, 3>(0u, 2u, 4u);
     var sec = array<u32, 3>(3u, 5u, 1u);
-    w[prim[idx.x]] = mx - md;
-    w[sec[idx.z]] = md - mn;
+    let p0 = prim[i0];
+    let s2 = sec[i2];
+    // Written out instead of `w[prim[idx[0]]] = …`: FXC cannot use a doubly indexed
+    // array reference as an l-value (X3500, #613).
+    if (p0 == 0u) {
+        w[0] = mx - md;
+    } else if (p0 == 2u) {
+        w[2] = mx - md;
+    } else {
+        w[4] = mx - md;
+    }
+    if (s2 == 3u) {
+        w[3] = md - mn;
+    } else if (s2 == 5u) {
+        w[5] = md - mn;
+    } else {
+        w[1] = md - mn;
+    }
     w[6] = max((mn - 0.5) * 2.0, 0.0);
     w[8] = max((0.5 - mx) * 2.0, 0.0);
     w[7] = clamp(1.0 - (abs(mx - 0.5) + abs(mn - 0.5)), 0.0, 1.0);
     return w;
 }
 
+// Black & White's Tint (effects::color_fx::bw_tint): the tint's hue and saturation at the
+// gray's luminosity (Color blend, weights 0.3 / 0.59 / 0.11, channels clipped toward the gray).
+// The weights are effects::BW_TINT_LUMA (checked by the test shader_constants_match_the_cpu).
+fn fxc_bw_tint(tint: vec3<f32>, gray: f32) -> vec3<f32> {
+    if (!(gray > 0.0)) {
+        return vec3<f32>(0.0);
+    }
+    if (gray >= 1.0) {
+        return vec3<f32>(gray);
+    }
+    let w = vec3<f32>(0.3, 0.59, 0.11);
+    let c = tint + vec3<f32>(gray - dot(tint, w));
+    let l = dot(c, w);
+    let n = min(min(c.x, c.y), c.z);
+    let x = max(max(c.x, c.y), c.z);
+    var o = c;
+    if (n < 0.0 && l - n > 1e-9) {
+        o = vec3<f32>(l) + (o - vec3<f32>(l)) * l / (l - n);
+    }
+    if (x > 1.0 && x - l > 1e-9) {
+        o = vec3<f32>(l) + (o - vec3<f32>(l)) * (1.0 - l) / (x - l);
+    }
+    return o;
+}
+
 // u[0].x = op:
 //  1 Color Balance   f[0] = shadows, f[1] = midtones, f[2] = highlights; u[0].y = preserve luminosity
 //  2 Vibrance        f[0] = (vibrance, saturation)
 //  3 Black & White   f[0] = (reds, yellows, greens, cyans), f[1] = (blues, magentas);
-//                    u[0].y = tint; f[2] = (tint hue, tint saturation)
+//                    u[0].y = tint; f[2] = tint colour
 //  4 Tritone         f[0] = highlights, f[1] = midtones, f[2] = shadows; f[3].x = 1 − blend
 //  5 Colorama        u[0].y = phase mode, u[0].z = interpolate; f[0] = (cycles, shift, 1 − blend)
 //  6 Channel Mixer   f[0..3] = output rows (r, g, b, const); u[0].y = monochrome
@@ -122,7 +172,7 @@ fn fxc_point(@builtin(global_invocation_id) gid: vec3<u32>) {
     switch P.u[0].x {
         case 1u: {
             if (a > 0.0) {
-                let c = px.xyz / a;
+                let c = unpremul_rgb(px.xyz, a);
                 let l = clamp(luminance(c), 0.0, 1.0);
                 let ws = clamp(1.0 - l * 2.0, 0.0, 1.0);
                 let wh = clamp(l * 2.0 - 1.0, 0.0, 1.0);
@@ -137,7 +187,7 @@ fn fxc_point(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
         case 2u: {
             if (a > 0.0) {
-                let c = px.xyz / a;
+                let c = unpremul_rgb(px.xyz, a);
                 let hsl = rgb_to_hsl(c);
                 let vib = P.f[0].x;
                 let sat = P.f[0].y;
@@ -147,7 +197,7 @@ fn fxc_point(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
         case 3u: {
             if (a > 0.0) {
-                let c = px.xyz / a;
+                let c = unpremul_rgb(px.xyz, a);
                 var w = array<f32, 6>(P.f[0].x, P.f[0].y, P.f[0].z, P.f[0].w, P.f[1].x, P.f[1].y);
                 let hsl = rgb_to_hsl(c);
                 let hp = hsl.x * 6.0;
@@ -159,15 +209,17 @@ fn fxc_point(@builtin(global_invocation_id) gid: vec3<u32>) {
                 let gray = max(mn + (mx - mn) * wt, 0.0);
                 var o = vec3<f32>(gray);
                 if (P.u[0].y != 0u) {
-                    o = hsl_to_rgb(P.f[2].x, P.f[2].y, min(gray, 1.0));
+                    o = fxc_bw_tint(P.f[2].xyz, gray);
                 }
                 px = vec4<f32>(o * a, a);
             }
         }
         case 4u: {
             if (a > 0.0) {
-                let c = px.xyz / a;
-                let l = clamp(luminance(c), 0.0, 1.0);
+                let c = unpremul_rgb(px.xyz, a);
+                // Rec. 601 weights, as effects::color_fx::tritone: effects::LUMA_601 (checked by
+                // the test shader_constants_match_the_cpu).
+                let l = clamp(dot(c, vec3<f32>(0.299, 0.587, 0.114)), 0.0, 1.0);
                 var t: vec3<f32>;
                 if (l < 0.5) {
                     t = fxc_mix(P.f[2].xyz, P.f[1].xyz, l * 2.0);
@@ -179,7 +231,7 @@ fn fxc_point(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
         case 5u: {
             if (a > 0.0) {
-                let c = px.xyz / a;
+                let c = unpremul_rgb(px.xyz, a);
                 var ph = fract_euclid(fxc_colorama_phase(c, a, P.u[0].y) * P.f[0].x + P.f[0].y);
                 if (P.u[0].z == 0u) {
                     ph = floor(ph * 6.0) / 6.0;
@@ -190,16 +242,17 @@ fn fxc_point(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
         case 6u: {
             if (a > 0.0) {
-                let c = px.xyz / a;
-                var o: vec3<f32>;
+                let c = unpremul_rgb(px.xyz, a);
+                var o = array<f32, 3>(0.0, 0.0, 0.0);
                 for (var i = 0; i < 3; i++) {
                     let r = P.f[i];
                     o[i] = max(c.x * r.x + c.y * r.y + c.z * r.z + r.w, 0.0);
                 }
+                var oo = vec3<f32>(o[0], o[1], o[2]);
                 if (P.u[0].y != 0u) {
-                    o = vec3<f32>(o.x);
+                    oo = vec3<f32>(oo.x);
                 }
-                px = vec4<f32>(o * a, a);
+                px = vec4<f32>(oo * a, a);
             }
         }
         case 7u: {
@@ -210,7 +263,7 @@ fn fxc_point(@builtin(global_invocation_id) gid: vec3<u32>) {
             }
             let c = fxc_unpremul(px);
             var w = fxc_sc_weights(c);
-            var o = c;
+            var o = array<f32, 3>(c.x, c.y, c.z);
             let relative = P.u[0].y != 0u;
             for (var r = 0u; r < 9u; r++) {
                 let wr = w[r];
@@ -228,7 +281,7 @@ fn fxc_point(@builtin(global_invocation_id) gid: vec3<u32>) {
                 }
             }
             let na = clamp(max(a, 0.0), 0.0, 1.0);
-            px = vec4<f32>(max(o, vec3<f32>(0.0)) * na, na);
+            px = vec4<f32>(max(vec3<f32>(o[0], o[1], o[2]), vec3<f32>(0.0)) * na, na);
         }
         case 8u: {
             let c = fxc_unpremul(px);
@@ -433,13 +486,15 @@ fn fxc_lumetri(@builtin(global_invocation_id) gid: vec3<u32>) {
         d = d + 0.5 * (st * wsh + ht * whi);
         c = c + (d - c) * intensity;
     }
+    var ca = array<f32, 3>(c.x, c.y, c.z);
     for (var i = 0u; i < 3u; i++) {
-        c[i] = fxc_tone_curve(c[i], data[20], data[21], data[22]);
+        ca[i] = fxc_tone_curve(ca[i], data[20], data[21], data[22]);
     }
     for (var i = 0u; i < 3u; i++) {
         let b = 23u + i * 3u;
-        c[i] = fxc_tone_curve(c[i], data[b], data[b + 1u], data[b + 2u]);
+        ca[i] = fxc_tone_curve(ca[i], data[b], data[b + 1u], data[b + 2u]);
     }
+    c = vec3<f32>(ca[0], ca[1], ca[2]);
     let ws = fxc_d3(32u);
     let wm = fxc_d3(35u);
     let wh3 = fxc_d3(38u);
@@ -536,7 +591,7 @@ fn fxc_morph(@builtin(global_invocation_id) gid: vec3<u32>) {
         lo = min(lo, v);
         hi = max(hi, v);
     }
-    var o = centre;
+    var o = array<f32, 4>(centre.x, centre.y, centre.z, centre.w);
     for (var i = 0; i < 4; i++) {
         if (modes[i] == 0u) {
             o[i] = lo[i];
@@ -544,7 +599,7 @@ fn fxc_morph(@builtin(global_invocation_id) gid: vec3<u32>) {
             o[i] = hi[i];
         }
     }
-    textureStore(out, p, o);
+    textureStore(out, p, vec4<f32>(o[0], o[1], o[2], o[3]));
 }
 
 // `src` + (`aux` − `src`) × f[0].x (Plane::zip_map lerp).
@@ -699,7 +754,16 @@ fn fxc_kl_final(@builtin(global_invocation_id) gid: vec3<u32>) {
     let ar = max(raw, 1e-4);
     var fg = max((c - (1.0 - ar) * screen) / ar, vec3<f32>(0.0));
     let spill = max(fxc_screen_diff(fxc_neutralise(fg, dbias), ix, bal), 0.0);
-    fg[ix.x] -= spill / P.f[1].w;
+    let spillv = fg[ix.x] - spill / P.f[1].w;
+    // Written out instead of `fg[ix.x] -= …`: FXC cannot use a vector component
+    // addressed by a runtime index as an l-value (X3500, #613).
+    if (ix.x == 0u) {
+        fg.x = spillv;
+    } else if (ix.x == 1u) {
+        fg.y = spillv;
+    } else {
+        fg.z = spillv;
+    }
     let intermediate = fg;
     fg = fxc_kl_replace(fg, c, P.u[1].x, P.f[2].xyz, max(sm - raw, 0.0));
     if (fg_cc) {
@@ -715,7 +779,15 @@ fn fxc_kl_final(@builtin(global_invocation_id) gid: vec3<u32>) {
         case 2u: {
             var cs = fxc_neutralise(c, dbias);
             let s2 = max(fxc_screen_diff(cs, ix, bal), 0.0);
-            cs[ix.x] -= s2;
+            let csv = cs[ix.x] - s2;
+            // Written out instead of `cs[ix.x] -= …` (#613, FXC).
+            if (ix.x == 0u) {
+                cs.x = csv;
+            } else if (ix.x == 1u) {
+                cs.y = csv;
+            } else {
+                cs.z = csv;
+            }
             if (fg_cc) {
                 cs = fxc_correct(cs, P.f[3].x, P.f[3].y, P.f[3].z);
             }
